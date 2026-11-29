@@ -20,6 +20,7 @@ class EcovacsGoToLocationCapability extends GoToLocationCapability {
             this.robot.getMapGeometry()
         );
 
+        await this.robot.ensureTaskSlotFree();
         await this.robot.callRosService(this.robot.commandFactory.goTo(x, y, 0));
     }
 

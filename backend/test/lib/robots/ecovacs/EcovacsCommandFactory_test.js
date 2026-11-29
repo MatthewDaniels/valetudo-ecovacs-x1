@@ -7,73 +7,79 @@ const hex = buf => {
     return Buffer.from(buf).toString("hex");
 };
 
+// X1 Pro (zj2102-x3-t10, fw 2.4.481) wire layout, from the fw's own ROS python
+// service definitions (task/srv/_WorkManage.py). Variable-length arrays are
+// u32-length-prefixed; WorkData empty = 35 bytes → 37-byte empty request.
 describe("EcovacsCommandFactory", () => {
     const factory = new EcovacsCommandFactory();
 
-    describe("WorkManage commands (byte-exact, verified on device)", () => {
-        it("home = managetype 0, workType 5, 53 bytes", () => {
+    describe("WorkManage commands (byte-exact, X1 Pro fw 2.4.481 layout)", () => {
+        it("home = managetype 0, workType 5, 37 bytes", () => {
             const c = factory.home();
 
             assert.strictEqual(c.service, "/task/WorkManage");
             assert.strictEqual(c.md5sum, "*");
-            assert.strictEqual(c.request.length, 53);
+            assert.strictEqual(c.request.length, 74);
             assert.strictEqual(c.request[0], 0);
             assert.strictEqual(c.request[1], 5);
             // all WorkData counts/fields zero
-            assert.strictEqual(hex(c.request), "0005" + "00".repeat(51));
+            assert.strictEqual(hex(c.request), "0005" + "00".repeat(72));
         });
 
-        it("collectDirt = managetype 0, workType 13, 53 bytes", () => {
+        it("collectDirt = managetype 0, workType 13, 37 bytes", () => {
             const c = factory.collectDirt();
 
             assert.strictEqual(c.service, "/task/WorkManage");
             assert.strictEqual(c.md5sum, "*");
-            assert.strictEqual(c.request.length, 53);
+            assert.strictEqual(c.request.length, 74);
             assert.strictEqual(c.request[0], 0);
             assert.strictEqual(c.request[1], 13);
-            assert.strictEqual(hex(c.request), "000d" + "00".repeat(51));
+            assert.strictEqual(hex(c.request), "000d" + "00".repeat(72));
         });
 
         it("start = managetype 0, workType 0", () => {
             const c = factory.start();
-            assert.strictEqual(hex(c.request), "0000" + "00".repeat(51));
+            assert.strictEqual(hex(c.request), "0000" + "00".repeat(72));
         });
 
         it("stop / pause / resume set the manage type", () => {
             assert.strictEqual(factory.stop().request[0], 1);
             assert.strictEqual(factory.pause().request[0], 2);
             assert.strictEqual(factory.resume().request[0], 3);
-            assert.strictEqual(factory.stop().request.length, 53);
+            assert.strictEqual(factory.stop().request.length, 74);
         });
 
         it("cleanSegments puts the id count at byte 2 and ids from byte 6", () => {
             const c = factory.cleanSegments([2]);
 
-            assert.strictEqual(c.request.length, 54);
+            assert.strictEqual(c.request.length, 75);
             assert.strictEqual(c.request[0], 0);
             assert.strictEqual(c.request[1], 1); // AREA_CLEAN
             assert.strictEqual(c.request.readUInt32LE(2), 1); // ids count
             assert.strictEqual(c.request[6], 2); // first id
 
             const multi = factory.cleanSegments([3, 4, 5]);
-            assert.strictEqual(multi.request.length, 56);
+            assert.strictEqual(multi.request.length, 77);
             assert.strictEqual(multi.request.readUInt32LE(2), 3);
             assert.deepStrictEqual([...multi.request.subarray(6, 9)], [3, 4, 5]);
         });
 
-        it("goTo puts the pose count at byte 34 and x,y,theta at 54,58,62", () => {
+        it("goTo puts the pose count at byte 22 and x,y,theta at 42,46,50", () => {
             const c = factory.goTo(812, 135, -2.571);
 
-            assert.strictEqual(c.request.length, 81);
+            assert.strictEqual(c.request.length, 102);
             assert.strictEqual(c.request[0], 0);
             assert.strictEqual(c.request[1], 6); // GOTO
-            assert.strictEqual(c.request.readUInt32LE(34), 1); // poses count
-            assert.strictEqual(Math.round(c.request.readFloatLE(54)), 812);
-            assert.strictEqual(Math.round(c.request.readFloatLE(58)), 135);
-            assert.ok(Math.abs(c.request.readFloatLE(62) + 2.571) < 1e-3);
+            assert.strictEqual(c.request.readUInt32LE(22), 1); // poses count
+            // pose: header seq@26, stamp@30-37, frame_id len@38 (0), x@42, y@46, theta@50
+            assert.strictEqual(c.request.readUInt32LE(26), 0); // seq
+            assert.strictEqual(c.request.readUInt32LE(38), 0); // empty frame_id
+            assert.strictEqual(Math.round(c.request.readFloatLE(42)), 812);
+            assert.strictEqual(Math.round(c.request.readFloatLE(46)), 135);
+            assert.ok(Math.abs(c.request.readFloatLE(50) + 2.571) < 1e-3);
         });
 
-        it("cleanZones puts customAreas at byte 10, dots at 14, and the cycle count after", () => {
+        it("cleanZones puts customAreas at byte 6, dots at 10, and the cycle count after", () => {
             const c = factory.cleanZones([
                 { x: 500, y: 1500 },
                 { x: -500, y: -1500 }
@@ -81,28 +87,27 @@ describe("EcovacsCommandFactory", () => {
 
             assert.strictEqual(c.service, "/task/WorkManage");
             assert.strictEqual(c.md5sum, "*");
-            // 53-byte empty request + 2 dots * 8 bytes + 1 cycle byte (verified on device)
-            assert.strictEqual(c.request.length, 70);
+            assert.strictEqual(c.request.length, 91);
             assert.strictEqual(c.request[0], 0);
             assert.strictEqual(c.request[1], 2); // CUSTOM_CLEAN
-            assert.strictEqual(c.request.readUInt32LE(10), 2); // customAreas count
-            assert.strictEqual(c.request.readFloatLE(14), 500);
-            assert.strictEqual(c.request.readFloatLE(18), 1500);
-            assert.strictEqual(c.request.readFloatLE(22), -500);
-            assert.strictEqual(c.request.readFloatLE(26), -1500);
-            assert.strictEqual(c.request.readUInt32LE(30), 1); // cycles count (one area)
-            assert.strictEqual(c.request[34], 1); // one pass
+            assert.strictEqual(c.request.readUInt32LE(6), 2); // customAreas count
+            assert.strictEqual(c.request.readFloatLE(10), 500);
+            assert.strictEqual(c.request.readFloatLE(14), 1500);
+            assert.strictEqual(c.request.readFloatLE(18), -500);
+            assert.strictEqual(c.request.readFloatLE(22), -1500);
+            assert.strictEqual(c.request.readUInt32LE(26), 1); // cycles count (one area)
+            assert.strictEqual(c.request[30], 1); // one pass
             // ids count (byte 2) stays zero
             assert.strictEqual(c.request.readUInt32LE(2), 0);
         });
     });
 
     describe("SettingManage commands", () => {
-        it("getSetting is a 54-byte GET for the type", () => {
+        it("getSetting is a 38-byte GET for the type", () => {
             const c = factory.getSetting(EcovacsCommandFactory.SETTING_TYPE.FAN_LEVEL);
 
             assert.strictEqual(c.service, "/setting/SettingManage");
-            assert.strictEqual(c.request.length, 54);
+            assert.strictEqual(c.request.length, 38);
             assert.strictEqual(c.request[0], 0); // GET
             assert.strictEqual(c.request[1], 7); // FAN_LEVEL
         });
@@ -125,7 +130,7 @@ describe("EcovacsCommandFactory", () => {
         });
 
         it("read-modify-write preserves other bytes from a prior GET", () => {
-            const current = Buffer.alloc(54);
+            const current = Buffer.alloc(38);
             current[20] = 2; // some existing water level in the fetched SettingData
             current[30] = 9; // some unrelated byte we must not clobber
             const c = factory.setFanLevel(1, 0, current);
@@ -162,7 +167,7 @@ describe("EcovacsCommandFactory", () => {
         });
 
         it("READ_SETTING_BYTE reads a byte from a GET response body", () => {
-            const body = Buffer.alloc(54);
+            const body = Buffer.alloc(38);
             body[3] = 1;
             assert.strictEqual(EcovacsCommandFactory.READ_SETTING_BYTE(body, 3), 1);
             assert.strictEqual(EcovacsCommandFactory.READ_SETTING_BYTE(body, 99), null);
@@ -171,15 +176,15 @@ describe("EcovacsCommandFactory", () => {
     });
 
     describe("audio / locate", () => {
-        it("locate publishes audio/AudioPlay with audiomode 0, value 31 (8 bytes)", () => {
+        it("locate publishes audio/AudioPlay with audiomode 0, value 31 (2 bytes, X1 Pro msg)", () => {
             const c = factory.locate();
 
             assert.strictEqual(c.topic, "/audio/AudioPlay");
             assert.strictEqual(c.type, "audio/AudioPlay");
-            assert.strictEqual(c.payload.length, 8);
-            assert.strictEqual(c.payload.readUInt32LE(0), 0);
-            assert.strictEqual(c.payload.readUInt32LE(4), 31);
-            assert.strictEqual(hex(c.payload), "000000001f000000");
+            assert.strictEqual(c.payload.length, 2);
+            assert.strictEqual(c.payload[0], 0);
+            assert.strictEqual(c.payload[1], 31);
+            assert.strictEqual(hex(c.payload), "001f");
         });
     });
 

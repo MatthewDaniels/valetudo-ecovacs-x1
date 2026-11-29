@@ -474,6 +474,10 @@ class EcovacsX1OmniValetudoRobot extends ValetudoRobot {
      * @public
      * @param {Buffer} payload a raw /map/ChargerDockInfo message body
      */
+    /**
+     * @public
+     * @param {Buffer} payload a raw /map/ChargerDockInfo message body
+     */
     handleChargerDockInfo(payload) {
         const d = EcovacsRobotStateParser.PARSE_CHARGER_DOCK_INFO(payload);
         if (!d) {
@@ -609,7 +613,15 @@ class EcovacsX1OmniValetudoRobot extends ValetudoRobot {
      */
     handleTaskInterruption() {
         const WS = EcovacsRobotStateParser.WORK_STATE;
-        if (this.lastWorkState && this.lastWorkState.state === WS.RUNNING && !this.lastError) {
+        const wasRunning = this.lastWorkState !== null && this.lastWorkState.state === WS.RUNNING;
+        // X1 Pro (fw 2.4.481): /task/WorkState transmits on change only — once the
+        // subscription drops, the cached state can never refresh (observed: stuck
+        // "cleaning" while docked). Drop the cache; updateStatus then falls back to
+        // the charger-derived docked/idle state until a fresh WorkState frame arrives.
+        this.lastWorkState = null;
+        this.updateStatus();
+        if (wasRunning && !this.lastError) {
+            // mid-run drop: the run's outcome is unknown — surface it; clears on next run
             this.setError(ERRORS.INTERRUPTED, "task topic publisher lost");
         }
     }
@@ -740,6 +752,16 @@ class EcovacsX1OmniValetudoRobot extends ValetudoRobot {
         }
 
         if (w && w.state !== WS.IDLE && w.worktype !== WT.IDLE) {
+            // X1 Pro (fw 2.4.481): worktype 18 = docked mop-drying (observed after wet
+            // cleans; the robot sits on the dock). Not in the X1 Plus enum — map it to
+            // DOCKED instead of falling through to "cleaning".
+            if (w.worktype === 18) {
+                this.state.upsertFirstMatchingAttribute(new stateAttrs.StatusStateAttribute({
+                    value: VALUE.DOCKED,
+                    flag: FLAG.NONE
+                }));
+                return;
+            }
             switch (w.worktype) {
                 case WT.RETURN:
                     value = VALUE.RETURNING;
@@ -870,6 +892,83 @@ class EcovacsX1OmniValetudoRobot extends ValetudoRobot {
     }
 
     /**
+     * Queries one consumable's remaining life via /lifespan/lifespan (GET_LIFESPAN).
+     *
+     * @public
+     * @param {number} part EcovacsCommandFactory.LIFESPAN_PART
+     * @returns {Promise<{percent: number, remaining: number, total: number}>}
+     */
+    async getLifespan(part) {
+        const resp = await this.callRosService(
+            this.commandFactory.lifespanService(EcovacsCommandFactory.LIFESPAN_OP.GET, part)
+        );
+
+        if (resp.length < 2 || resp[0] !== 0) {
+            throw new Error(`lifespan GET failed (result ${resp.length ? resp[0] : "empty"})`);
+        }
+
+        let off = 1;
+        const readArr = () => {
+            const n = resp.readUInt32LE(off);
+            off += 4;
+            const arr = [];
+            for (let i = 0; i < n; i++) {
+                arr.push(resp.readUInt32LE(off));
+                off += 4;
+            }
+            return arr;
+        };
+
+        const life = readArr();
+        const total = readArr();
+        const remaining = life[0] ?? 0;
+        const totalMinutes = total[0] ?? 0;
+
+        return {
+            remaining: remaining,
+            total: totalMinutes,
+            percent: totalMinutes > 0 ? Math.max(0, Math.min(100, Math.round((remaining / totalMinutes) * 100))) : 0
+        };
+    }
+
+    /**
+     * Resets one consumable's life counters via /lifespan/lifespan (RESET_LIFESPAN).
+     *
+     * @public
+     * @param {number} part EcovacsCommandFactory.LIFESPAN_PART
+     * @returns {Promise<void>}
+     */
+    async resetLifespan(part) {
+        const resp = await this.callRosService(
+            this.commandFactory.lifespanService(EcovacsCommandFactory.LIFESPAN_OP.RESET, part)
+        );
+
+        if (resp.length < 1 || resp[0] !== 0) {
+            throw new Error(`lifespan RESET failed (result ${resp.length ? resp[0] : "empty"})`);
+        }
+    }
+
+    /**
+     * X1 Pro (fw 2.4.481): the dock's mop-drying cycle runs as vendor task worktype 18
+     * and OCCUPIES the task system — new task commands are silently ignored while it
+     * runs (observed: area cleans during drying never start). The vendor app interrupts
+     * the drying when the user starts a clean; so do we: stop worktype 18, then proceed.
+     *
+     * @public
+     * @returns {Promise<void>}
+     */
+    async ensureTaskSlotFree() {
+        const w = this.lastWorkState;
+
+        if (w && w.worktype === 18) {
+            await this.callRosService(this.commandFactory.workManageCommand(1, 18));
+            this.lastWorkState = null;
+            this.updateStatus();
+            Logger.info("Interrupted dock mop-drying to start a new task");
+        }
+    }
+
+    /**
      * Publishes a one-shot message to a topic the robot subscribes to (e.g. the locate sound).
      *
      * @param {{topic: string, type: string, payload: Buffer}} command
@@ -892,8 +991,31 @@ class EcovacsX1OmniValetudoRobot extends ValetudoRobot {
      * @returns {Promise<void>}
      */
     async applySetting(settingType, writes) {
-        const current = await this.callRosService(this.commandFactory.getSetting(settingType));
-        await this.callRosService(this.commandFactory.buildSettingSet(settingType, current, writes));
+        // X1 Pro (fw 2.4.481): the vendor's SettingManage service intermittently rejects
+        // requests with "Buffer Overrun" even for well-formed frames (observed: identical
+        // requests failing and succeeding seconds apart; ~15 s spacing reliable). Retry.
+        const attempts = 4;
+        const delayMs = 8000;
+        let current;
+        for (let i = 0; i < attempts; i++) {
+            try {
+                current = await this.callRosService(this.commandFactory.getSetting(settingType));
+                break;
+            } catch (e) {
+                if (i === attempts - 1) throw e;
+                await new Promise(r => setTimeout(r, delayMs));
+            }
+        }
+
+        for (let i = 0; i < attempts; i++) {
+            try {
+                await this.callRosService(this.commandFactory.buildSettingSet(settingType, current, writes));
+                return;
+            } catch (e) {
+                if (i === attempts - 1) throw e;
+                await new Promise(r => setTimeout(r, delayMs));
+            }
+        }
     }
 
     /**

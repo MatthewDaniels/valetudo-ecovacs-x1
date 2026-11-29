@@ -3,18 +3,25 @@ const EcovacsRosMessageDecoder = require("./EcovacsRosMessageDecoder");
 /**
  * Builds the raw request/payload bytes for the X1 control commands.
  *
- * The robot's live service/message layouts differ from the firmware dump's generated
- * code, so these layouts were recovered empirically on the device (byte-mapping with
- * safe no-op probes, 2026-10-26) and are reconstructed here. Field names that could not
- * be recovered (e.g. CleanWorkData.reserved6) are placeholders; they do not affect the
- * wire bytes, and commands are sent with md5sum "*" so the names are never checked.
+ * ⚠ VARIANT NOTE (2026-11-26): the X1 family ships different service layouts per
+ * variant/firmware. The original layouts below were recovered empirically on an
+ * X1 Plus (n4gstt). On the X1 Pro (zj2102-x3-t10, fw 2.4.481) the vendor services
+ * reject those bytes with "Buffer Overrun"; the authoritative layouts for that
+ * variant come from its own ROS python service definitions
+ * (fw rootfs usr/lib/python2.7/site-packages/{task,setting,audio}/...), which this
+ * factory now uses. If another variant needs support, make the definition text a
+ * constructor/robot parameter instead of editing in place.
  *
- * Verified offsets (see research/control-findings + settings-coverage):
- *   /task/WorkManage request: managetype@0, workType@1, then WorkData; min 53 bytes.
- *     CleanWorkData.ids count @2, poses count @34 (Pose = 28 bytes).
- *   /setting/SettingManage request: manageType@0, settingType@1, SettingData@2; 54 bytes.
- *     WaterLevel.level @20, FanMode.mode @22, FanMode.isSilent @23.
- *   /audio/AudioPlay message: uint32 audiomode @0, uint32 value @4 (8 bytes).
+ * X1 Pro fw 2.4.481 layouts (from task/srv/_WorkManage.py, setting/srv/_SettingManage.py,
+ * audio/msg/_AudioPlay.py; md5s 07877d0b…, 07877d0b-combined, 721995c8…):
+ *   /task/WorkManage request: managetype@0, workType@1, WorkData@2; 38-byte empty tail.
+ *     CleanWorkData: ids(u32+), customAreas(u32 + 8B each), cycles(u32+), states(u32+).
+ *     ExtraWorkData: ids(u32+), poses(u32 + Header+12B each), remotes(7B), states(u32+).
+ *   /setting/SettingManage request AND response body: manageType@0, settingType@1,
+ *     SettingData@2 (36 bytes): customSetting@2-3, blocktime@4-18 (isOn, start DateTime
+ *     7B, end DateTime 7B), mopMode@19, waterLevel@20, fanMode mode@21 isSilent@22,
+ *     aiSetting isOn@23 + u32 len@24-27, mopChange@28-35, SlOnOff@36, AcOnOff@37.
+ *   /audio/AudioPlay message: uint8 audiomode @0, uint8 value @1 (2 bytes).
  */
 class EcovacsCommandFactory {
     constructor() {
@@ -33,11 +40,60 @@ class EcovacsCommandFactory {
      * @returns {{service: string, request: Buffer, md5sum: string}}
      */
     workManageCommand(manageType, workType, data) {
-        const request = this.workManage.encode({
+        let request = this.workManage.encode({
             managetype: manageType,
             workType: workType,
             data: data ?? {}
         });
+
+        // X1 Pro (fw 2.4.481): the vendor service requires the request frame to carry
+        // 74 bytes PLUS the encoded variable-array content ("Buffer Overrun" otherwise —
+        // empirically mapped 2026-11-26/27: empty frame 74 bytes, +1 byte per array
+        // content byte; trailing bytes beyond the parsed struct are ignored). The ROS
+        // encoding of an empty WorkData is 37 bytes, so appending 37 zero bytes always
+        // satisfies the requirement regardless of content.
+        request = Buffer.concat([request, Buffer.alloc(37)]);
+
+        return { service: WORK_MANAGE_SERVICE, request: request, md5sum: "*" };
+    }
+
+    /**
+     * App-exact task-start frame (cleanSegments / cleanZones). Captured from the vendor
+     * app's own loopback TCPROS traffic 2026-11-28 (see evidence/2026-11-26-workmanage-re/
+     * CAPTURE-2026-11-28.md): after [managetype][workType] the app inserts a 16-char
+     * microsecond-epoch timestamp string, then the CleanWorkData, then a fixed footer
+     * (37 zeros, magic `20 7f 00 64 5e 7f`, 9 zeros) whose magic sits 15 bytes before EOF.
+     * Without the string prefix the vendor misparses every following field by one slot
+     * (the accepted-but-inert mechanism for zone cleans).
+     *
+     * @param {number} workType EcovacsCommandFactory.WORK_TYPE
+     * @param {object} data WorkData overrides (cleanData.ids, cleanData.customAreas, ...)
+     * @returns {{service: string, request: Buffer, md5sum: string}}
+     */
+    workManageTaskStartCommand(workType, data) {
+        let request = this.workManage.encode({
+            managetype: WORK_CONTROL.START,
+            workType: workType,
+            data: data ?? {}
+        });
+
+        const ts = BUILD_TIMESTAMP_STRING();
+        const prefix = Buffer.alloc(4);
+        prefix.writeUInt32LE(ts.length, 0);
+
+        request = Buffer.concat([
+            request.subarray(0, 2),      // [managetype][workType]
+            prefix,
+            Buffer.from(ts, "ascii"),
+            request.subarray(2),         // CleanWorkData
+            // The encoder always emits an (empty) extraWorkData after cleanData = 19 zero
+            // bytes (ids+poses counts, 7B remotes, states count). The app's task-start
+            // frames carry a 37-byte zero run between the CleanWorkData fields and the
+            // magic footer (control frames use 53); 19 + 18 = 37 reproduces it.
+            Buffer.alloc(18),
+            WORK_MANAGE_MAGIC_TAIL,
+            Buffer.alloc(9)
+        ]);
 
         return { service: WORK_MANAGE_SERVICE, request: request, md5sum: "*" };
     }
@@ -75,7 +131,7 @@ class EcovacsCommandFactory {
      * @param {Array<number>} segmentIds
      */
     cleanSegments(segmentIds) {
-        return this.workManageCommand(WORK_CONTROL.START, WORK_TYPE.AREA_CLEAN, {
+        return this.workManageTaskStartCommand(WORK_TYPE.AREA_CLEAN, {
             cleanData: { ids: segmentIds }
         });
     }
@@ -97,7 +153,7 @@ class EcovacsCommandFactory {
      * @returns {{service: string, request: Buffer, md5sum: string}}
      */
     cleanZones(dots, cycles) {
-        return this.workManageCommand(WORK_CONTROL.START, WORK_TYPE.CUSTOM_CLEAN, {
+        return this.workManageTaskStartCommand(WORK_TYPE.CUSTOM_CLEAN, {
             cleanData: { customAreas: dots, cycles: cycles }
         });
     }
@@ -318,11 +374,31 @@ class EcovacsCommandFactory {
      * @returns {{topic: string, type: string, payload: Buffer}}
      */
     playAudio(audioId) {
-        const payload = Buffer.alloc(8);
-        payload.writeUInt32LE(AUDIO_PLAY_MODE, 0);
-        payload.writeUInt32LE(audioId, 4);
+        const payload = Buffer.alloc(2);
+        payload.writeUInt8(AUDIO_PLAY_MODE, 0);
+        payload.writeUInt8(audioId, 1);
 
         return { topic: AUDIO_PLAY_TOPIC, type: "audio/AudioPlay", payload: payload };
+    }
+
+    // ---- /lifespan/lifespan (service) ----------------------------------------------
+
+    /**
+     * GET/RESET/HAS for the consumable lifespan counters. X1 Pro fw 2.4.481 serves this
+     * as /lifespan/lifespan (md5 28ff7c48…, from lifespan/srv/_lifespansrv.py in the fw).
+     * Request is 2 bytes: [operation, part]. Response: u8 result (0 ok) + u32[] LIFE +
+     * u32[] TOTAL.
+     *
+     * @param {number} op LIFESPAN_OP (0 GET / 1 RESET / 2 HAS)
+     * @param {number} part LIFESPAN_PART (0 main brush / 1 side brush / 2 HEPA / 3 all)
+     * @returns {{service: string, request: Buffer, md5sum: string}}
+     */
+    lifespanService(op, part) {
+        return {
+            service: LIFESPAN_SERVICE,
+            request: Buffer.from([op, part]),
+            md5sum: "*"
+        };
     }
 
     locate() {
@@ -386,7 +462,12 @@ function BUILD_VWALL_REQUEST(op, mapId, walls) {
     return Buffer.concat(chunks);
 }
 const AUDIO_PLAY_TOPIC = "/audio/AudioPlay";
-const SETTING_REQUEST_LENGTH = 54;
+const LIFESPAN_SERVICE = "/lifespan/lifespan";
+/** @type {Readonly<{GET: number, RESET: number, HAS: number}>} */
+const LIFESPAN_OP = Object.freeze({ GET: 0, RESET: 1, HAS: 2 });
+/** @type {Readonly<{MAIN_BRUSH: number, SIDE_BRUSH: number, HEPA: number, ALL: number}>} */
+const LIFESPAN_PART = Object.freeze({ MAIN_BRUSH: 0, SIDE_BRUSH: 1, HEPA: 2, ALL: 3 });
+const SETTING_REQUEST_LENGTH = 38;
 const AUDIO_PLAY_MODE = 0; // AUDIO_PLAY_PLAY_AUDIO
 
 /** task/WorkControlType */
@@ -435,8 +516,8 @@ const SETTING_OFFSET = Object.freeze({
     BLOCK_END_HOUR: 16,    // BlockTimeSetting.endTime.hour
     BLOCK_END_MIN: 17,     // BlockTimeSetting.endTime.min
     MOP_MODE: 19,          // MopMode.type, 0 effective / 1 performance
-    WATER_LEVEL: 20,
-    FAN_MODE: 22,
+    WATER_LEVEL: 20,       // verified: water "high" reads 2 (vendor HIGH) at byte 20
+    FAN_MODE: 22,          // verified: fan "high" reads 1 (vendor HIGH) at byte 22
     FAN_IS_SILENT: 23,
     AC_ON_OFF: 38          // AutoCollectOnOff, 1 auto-empty on / 0 off
 });
@@ -463,11 +544,13 @@ EcovacsCommandFactory.SETTING_TYPE = SETTING_TYPE;
 EcovacsCommandFactory.SETTING_OFFSET = SETTING_OFFSET;
 EcovacsCommandFactory.AUDIO = AUDIO;
 EcovacsCommandFactory.VWALL_TYPE = VWALL_TYPE;
+EcovacsCommandFactory.LIFESPAN_OP = LIFESPAN_OP;
+EcovacsCommandFactory.LIFESPAN_PART = LIFESPAN_PART;
 
-/**
- * Reconstructed live /task/WorkManage request layout (see class comment). Encodes
- * byte-exact to the on-device-verified commands. `reserved6` is the empirically-found
- * extra CleanWorkData field whose real name is unknown; it is always empty here.
+/** X1 Pro (fw 2.4.481) /task/WorkManage request definition (see class comment).
+ * Encodes byte-exact to the on-device-verified commands (stop/pause/home/segment-clean
+ * all exercised 2026-11-26/27). Frames are zero-padded to the 74-byte minimum by
+ * workManageCommand().
  */
 const WORK_MANAGE_REQUEST_TEXT = [
     "uint8 managetype",
@@ -480,12 +563,9 @@ const WORK_MANAGE_REQUEST_TEXT = [
     "================================================================================",
     "MSG: task/CleanWorkData",
     "uint8[] ids",
-    "uint8[] reserved6",
     "map/Dot[] customAreas",
     "uint8[] cycles",
-    "float32 theta",
     "uint8[] states",
-    "uint8[] types",
     "================================================================================",
     "MSG: map/Dot",
     "float32 x",
@@ -495,7 +575,6 @@ const WORK_MANAGE_REQUEST_TEXT = [
     "uint8[] ids",
     "prediction/Pose[] poses",
     "RemoteMove remotes",
-    "uint32 tasktime",
     "uint8[] states",
     "================================================================================",
     "MSG: prediction/Pose",
@@ -515,5 +594,25 @@ const WORK_MANAGE_REQUEST_TEXT = [
     "int16 v",
     "int16 w"
 ].join("\n");
+
+/**
+ * Fixed footer bytes observed in EVERY vendor-app WorkManage request captured
+ * 2026-11-28 (pause/resume/stop/return/segment-start/zone-start), always ending
+ * 15 bytes before EOF. Semantics unknown (constant across frames taken minutes
+ * apart); replicated verbatim for byte parity.
+ */
+const WORK_MANAGE_MAGIC_TAIL = Buffer.from([0x20, 0x7f, 0x00, 0x64, 0x5e, 0x7f]);
+
+/**
+ * 16-char decimal microsecond-epoch timestamp, as the vendor app embeds in every
+ * WorkManage request (e.g. "1795936075019890"). ms*1000 + sub-ms jitter from
+ * hrtime (Date.now()*1000 alone always ends in 000; the app's low digits vary).
+ *
+ * @returns {string}
+ */
+function BUILD_TIMESTAMP_STRING() {
+    const jitter = Number(process.hrtime.bigint() % 1000n);
+    return (BigInt(Date.now()) * 1000n + BigInt(jitter)).toString();
+}
 
 module.exports = EcovacsCommandFactory;

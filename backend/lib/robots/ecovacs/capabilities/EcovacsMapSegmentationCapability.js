@@ -22,6 +22,7 @@ class EcovacsMapSegmentationCapability extends MapSegmentationCapability {
             throw new Error("No valid segment ids to clean");
         }
 
+        await this.robot.ensureTaskSlotFree();
         await this.robot.callRosService(this.robot.commandFactory.cleanSegments(ids));
     }
 

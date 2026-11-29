@@ -7,6 +7,7 @@ const BasicControlCapability = require("../../../core/capabilities/BasicControlC
  */
 class EcovacsBasicControlCapability extends BasicControlCapability {
     async start() {
+        await this.robot.ensureTaskSlotFree();
         await this.robot.callRosService(this.robot.commandFactory.start());
     }
 

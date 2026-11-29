@@ -1,5 +1,11 @@
 #!/usr/bin/env node
 
+// X1 (kernel 4.14, musl-static build): musl's resolver synthesizes both 127.0.0.1 and
+// ::1 for "localhost" and returns the IPv6 address first, while the robot's ROS nodes
+// bind IPv4-only (127.0.0.1) — so the default verbatim result order makes every ROS
+// TCPROS/XML-RPC slave connection hit ECONNREFUSED ::1:<port>. Force IPv4-first.
+require("dns").setDefaultResultOrder("ipv4first");
+
 const Logger = require("./lib/Logger");
 const Valetudo = require("./lib/Valetudo");
 

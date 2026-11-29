@@ -39,18 +39,15 @@ class MapSegmentationCapabilityMqttHandle extends CapabilityMqttHandle {
                         requestOptions.customOrder = true;
                     }
 
-                    const robotSegments = await this.capability.getSegments();
-                    const segments = [];
-
-                    for (const id of reqSegments.segment_ids) {
-                        const segment = robotSegments.find(segm => {
-                            return segm.id === `${id}`; // Ensure that it works even if the user incorrectly passes numbers
-                        });
-                        if (!segment) {
-                            throw new Error(`Segment ID does not exist, or map was not loaded: ${id}`);
-                        }
-                        segments.push(segment);
-                    }
+                    // X1 Pro (fw 2.4.481): the WorkManage area ids (the SpotArealist
+                    // areaids in the robot's map files) are a DIFFERENT id space than the
+                    // map's display segment ids, and the vendor resolves them
+                    // authoritatively. Pass the requested ids through untouched — the
+                    // vendor replies "Could not find the requested area" for unknown ids,
+                    // which surfaces as a clean task error instead of a hard failure here.
+                    const segments = reqSegments.segment_ids.map(id => {
+                        return { id: `${id}` };
+                    });
 
                     await this.capability.executeSegmentAction(segments, requestOptions);
                 } else {

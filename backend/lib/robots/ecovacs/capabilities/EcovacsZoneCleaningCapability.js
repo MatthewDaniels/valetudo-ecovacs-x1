@@ -37,6 +37,7 @@ class EcovacsZoneCleaningCapability extends ZoneCleaningCapability {
             return;
         }
 
+        await this.robot.ensureTaskSlotFree();
         await this.robot.callRosService(this.robot.commandFactory.cleanZones(dots, cycles));
     }
 }

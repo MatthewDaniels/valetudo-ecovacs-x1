@@ -19,6 +19,7 @@ function makeRobot() {
             calls.push(cmd);
             return Buffer.alloc(54);
         },
+        ensureTaskSlotFree: async () => {},
         publishRosMessage: async cmd => {
             publishes.push(cmd);
         },
@@ -228,7 +229,7 @@ describe("Ecovacs control capabilities", () => {
 
             assert.strictEqual(robot.publishes.length, 1);
             assert.strictEqual(robot.publishes[0].topic, "/audio/AudioPlay");
-            assert.strictEqual(robot.publishes[0].payload.readUInt32LE(4), 31);
+            assert.strictEqual(robot.publishes[0].payload[1], 31);
         });
     });
 
@@ -239,10 +240,10 @@ describe("Ecovacs control capabilities", () => {
 
             const req = robot.calls[0].request;
             assert.strictEqual(req[1], 6); // GOTO
-            assert.strictEqual(req.readUInt32LE(34), 1); // one pose
+            assert.strictEqual(req.readUInt32LE(22), 1); // one pose
             // (2050/5 - 400)*50 = 500 mm ; (2100/5 - 400)*50 = 1000 mm
-            assert.strictEqual(Math.round(req.readFloatLE(54)), 500);
-            assert.strictEqual(Math.round(req.readFloatLE(58)), 1000);
+            assert.strictEqual(Math.round(req.readFloatLE(42)), 500);
+            assert.strictEqual(Math.round(req.readFloatLE(46)), 1000);
         });
 
         it("POINT_CM_TO_WORLD_MM inverts the map transform", () => {
@@ -289,14 +290,14 @@ describe("Ecovacs control capabilities", () => {
 
             const req = robot.calls[0].request;
             assert.strictEqual(req[1], 2); // CUSTOM_CLEAN
-            assert.strictEqual(req.readUInt32LE(10), 2); // two dots (pA, pC)
+            assert.strictEqual(req.readUInt32LE(6), 2); // two dots (pA, pC)
             // (2050/5 - 400)*50 = 500 ; (2150/5 - 400)*50 = 1500
+            assert.strictEqual(req.readFloatLE(10), 500);
             assert.strictEqual(req.readFloatLE(14), 500);
-            assert.strictEqual(req.readFloatLE(18), 500);
+            assert.strictEqual(req.readFloatLE(18), 1500);
             assert.strictEqual(req.readFloatLE(22), 1500);
-            assert.strictEqual(req.readFloatLE(26), 1500);
-            assert.strictEqual(req.readUInt32LE(30), 1); // one area -> one cycle entry
-            assert.strictEqual(req[34], 1); // one pass (default iterations)
+            assert.strictEqual(req.readUInt32LE(26), 1); // one area -> one cycle entry
+            assert.strictEqual(req[30], 1); // one pass (default iterations)
         });
 
         it("flattens multiple zones into dot pairs", async () => {
@@ -310,8 +311,8 @@ describe("Ecovacs control capabilities", () => {
             await cap.start({ zones: [zone, zone] });
 
             const req = robot.calls[0].request;
-            assert.strictEqual(req.readUInt32LE(10), 4); // two zones -> four dots
-            assert.strictEqual(req.readUInt32LE(46), 2); // -> two cycle entries (after 4 dots)
+            assert.strictEqual(req.readUInt32LE(6), 4); // two zones -> four dots
+            assert.strictEqual(req.readUInt32LE(42), 2); // -> two cycle entries (after 4 dots)
         });
 
         it("sends nothing when no zones are given", async () => {

@@ -5,13 +5,16 @@ const EcovacsRosLink = require("../../../../../lib/robots/ecovacs/ros/EcovacsRos
 
 function fakeGraph() {
     const subs = {};
+    const subsByTopic = {};
     const calls = [];
     const client = {
         subscribe: (topic, handlers) => {
-            subs[topic] = { handlers: handlers, closed: false };
+            const record = { handlers: handlers, closed: false };
+            (subsByTopic[topic] = subsByTopic[topic] ?? []).push(record);
+            subs[topic] = record; // latest subscription wins; subsByTopic keeps the full history
             return {
                 close: () => {
-                    subs[topic].closed = true;
+                    record.closed = true;
                 }
             };
         },
@@ -20,7 +23,7 @@ function fakeGraph() {
             return Buffer.from("map-bytes");
         }
     };
-    return { subs: subs, calls: calls, client: client };
+    return { subs: subs, subsByTopic: subsByTopic, calls: calls, client: client };
 }
 
 function fakeRobot() {
@@ -139,5 +142,103 @@ describe("EcovacsRosLink", () => {
         link.stop();
 
         assert.strictEqual(robot.maps.length, 0);
+    });
+
+    it("resubscribes every topic when /robot/Robot goes silent", () => {
+        const graph = fakeGraph();
+        const robot = fakeRobot();
+        const link = new EcovacsRosLink({ robot: robot, client: graph.client, mapPollIntervalMs: 0, robotStateIntervalMs: 0, stalenessWatchdogMs: 60000, watchdogIntervalMs: 0 });
+        link.start();
+        graph.subs["/robot/Robot"].handlers.onMessage(Buffer.from("r"));
+
+        // simulate silence past the threshold without real time passing
+        link.robotStateAliveAtMs -= 60000 + 1;
+        link.checkStaleness();
+
+        for (const records of Object.values(graph.subsByTopic)) {
+            assert.strictEqual(records.length, 2);
+            assert.ok(records[0].closed, "stale subscription should be closed");
+            assert.ok(!records[1].closed, "fresh subscription should be open");
+        }
+        // the robot state handler still works through the fresh subscription
+        graph.subs["/robot/Robot"].handlers.onMessage(Buffer.from("r2"));
+        assert.strictEqual(robot.robotStates.length, 2);
+
+        link.stop();
+    });
+
+    it("does not resubscribe while /robot/Robot keeps delivering", () => {
+        const graph = fakeGraph();
+        const robot = fakeRobot();
+        const link = new EcovacsRosLink({ robot: robot, client: graph.client, mapPollIntervalMs: 0, robotStateIntervalMs: 0, stalenessWatchdogMs: 60000, watchdogIntervalMs: 0 });
+        link.start();
+        graph.subs["/robot/Robot"].handlers.onMessage(Buffer.from("r"));
+        link.checkStaleness(); // fresh frame moments ago
+        graph.subs["/robot/Robot"].handlers.onMessage(Buffer.from("r"));
+        link.checkStaleness();
+
+        for (const records of Object.values(graph.subsByTopic)) {
+            assert.strictEqual(records.length, 1);
+            assert.ok(!records[0].closed);
+        }
+
+        link.stop();
+    });
+
+    it("does not resubscribe before /robot/Robot ever connected (backoff territory)", () => {
+        const graph = fakeGraph();
+        const robot = fakeRobot();
+        const link = new EcovacsRosLink({ robot: robot, client: graph.client, mapPollIntervalMs: 0, stalenessWatchdogMs: 60000, watchdogIntervalMs: 0 });
+        link.start();
+        link.robotStateAliveAtMs = 0; // no header, no frame, ever
+        link.checkStaleness();
+
+        for (const records of Object.values(graph.subsByTopic)) {
+            assert.strictEqual(records.length, 1);
+        }
+
+        link.stop();
+    });
+
+    it("resubscribes from the armed timer when frames stop", async () => {
+        const graph = fakeGraph();
+        const robot = fakeRobot();
+        const link = new EcovacsRosLink({ robot: robot, client: graph.client, mapPollIntervalMs: 0, robotStateIntervalMs: 0, stalenessWatchdogMs: 60, watchdogIntervalMs: 20 });
+        link.start();
+        graph.subs["/robot/Robot"].handlers.onMessage(Buffer.from("r"));
+        await new Promise(resolve => setTimeout(resolve, 200));
+        link.stop();
+
+        for (const records of Object.values(graph.subsByTopic)) {
+            // the fresh subscription may itself have been resubscribed by a later tick
+            // (it never delivers frames in this test), so only assert a resubscribe happened
+            assert.ok(records.length >= 2, `expected at least 2 subscription generations, got ${records.length}`);
+            assert.ok(records[0].closed);
+        }
+    });
+
+    it("logs CLOCK_DISCONTINUITY when the wall clock jumps", () => {
+        const Logger = require("../../../../../lib/Logger");
+        const warns = [];
+        const origWarn = Logger.warn;
+        Logger.warn = (...args) => {
+            warns.push(args.join(" "));
+        };
+        let link;
+        try {
+            const graph = fakeGraph();
+            const robot = fakeRobot();
+            link = new EcovacsRosLink({ robot: robot, client: graph.client, mapPollIntervalMs: 0, stalenessWatchdogMs: 60000, watchdogIntervalMs: 0 });
+            link.start(); // arms the wall/monotonic stamps
+            link.lastWatchdogWallMs -= 20 * 3600 * 1000; // simulate the vendor daemon stepping the wall clock −20 h since the armed stamp
+            link.checkStaleness();
+
+            assert.ok(warns.some(w => w.includes("CLOCK_DISCONTINUITY")), `expected a CLOCK_DISCONTINUITY warning, got: ${JSON.stringify(warns)}`);
+        } finally {
+            Logger.warn = origWarn;
+            if (link) {
+                link.stop();
+            }
+        }
     });
 });
